@@ -18,7 +18,6 @@ DEFAULTS = {
     "area": 1,
     "open": 4,
     "close": 2,
-    # 全局 gain（核心新增）
     "gain_denoise": 1.0,
     "gain_sharp": 70,
     "gain_thresh": 1.2,
@@ -28,7 +27,7 @@ DEFAULTS = {
 
 
 # =========================
-# PARAM MAP（含 gain）
+# PARAM MAP
 # =========================
 def map_params(p, H, W):
 
@@ -52,16 +51,19 @@ def map_params(p, H, W):
 
 
 # =========================
-# 单参数调节
+# 单参数调节（支持 back）
 # =========================
 def tune_loop(name, value, apply_fn):
 
     while True:
         print(f"\n--- tuning {name} --- current={value}")
-        v = input("Enter=keep / number=new: ").strip()
+        v = input("Enter=keep / number=new / b=back: ").strip()
 
         if v == "":
-            return value
+            return value, "ok"
+
+        if v.lower() == "b":
+            return value, "back"
 
         try:
             v = float(v)
@@ -94,14 +96,10 @@ for filename in os.listdir(INPUT_DIR):
 
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
-    # =========================
-    # DEFAULT QUICK RUN
-    # =========================
+    # ===== default preview =====
     sigma, alpha, blockSize, C, MIN_AREA = map_params(params, H, W)
 
     denoised = cv2.GaussianBlur(gray, (5, 5), sigma)
-
-    # ⭐ 正确 sharpen（修复版）
     blur = cv2.GaussianBlur(denoised, (5, 5), sigma)
     sharp = cv2.addWeighted(denoised, 1 + alpha, blur, -alpha, 0)
 
@@ -113,13 +111,11 @@ for filename in os.listdir(INPUT_DIR):
 
     if params["open"] > 0:
         k = int(1 + params["open"] * params["gain_morph"])
-        kernel = np.ones((k, k), np.uint8)
-        morph = cv2.morphologyEx(morph, cv2.MORPH_OPEN, kernel)
+        morph = cv2.morphologyEx(morph, cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
 
     if params["close"] > 0:
         k = int(1 + params["close"] * params["gain_morph"])
-        kernel = np.ones((k, k), np.uint8)
-        morph = cv2.morphologyEx(morph, cv2.MORPH_CLOSE, kernel)
+        morph = cv2.morphologyEx(morph, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
 
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(morph)
 
@@ -144,143 +140,176 @@ for filename in os.listdir(INPUT_DIR):
     elif cmd != "s":
         continue
 
-    print("\n--- ENTER TUNING ---")
-
     # =========================
-    # STEP 1: DENOISE
+    # STATE MACHINE
     # =========================
-    def apply_denoise(v):
-        p = params.copy()
-        p["denoise"] = v
-        sigma, _, _, _, _ = map_params(p, H, W)
-        return cv2.GaussianBlur(gray, (5, 5), sigma)
+    step = 0
 
-    params["denoise"] = tune_loop("denoise", params["denoise"], apply_denoise)
+    while step < 5:
 
-    sigma, _, _, _, _ = map_params(params, H, W)
-    denoised = cv2.GaussianBlur(gray, (5, 5), sigma)
+        # STEP 0: DENOISE
+        if step == 0:
 
-    # =========================
-    # STEP 2: SHARPEN
-    # =========================
-    def apply_sharpen(v):
-        p = params.copy()
-        p["sharpen"] = v
-        sigma, alpha, _, _, _ = map_params(p, H, W)
-        blur = cv2.GaussianBlur(denoised, (5, 5), sigma)
-        return cv2.addWeighted(denoised, 1 + alpha, blur, -alpha, 0)
+            def apply_denoise(v):
+                p = params.copy()
+                p["denoise"] = v
+                sigma, _, _, _, _ = map_params(p, H, W)
+                return cv2.GaussianBlur(gray, (5, 5), sigma)
 
-    params["sharpen"] = tune_loop("sharpen", params["sharpen"], apply_sharpen)
+            val, state = tune_loop("denoise", params["denoise"], apply_denoise)
+            params["denoise"] = val
 
-    sigma, alpha, _, _, _ = map_params(params, H, W)
-    blur = cv2.GaussianBlur(denoised, (5, 5), sigma)
-    sharp = cv2.addWeighted(denoised, 1 + alpha, blur, -alpha, 0)
+            if state == "back":
+                step = max(0, step - 1)
+            else:
+                sigma, _, _, _, _ = map_params(params, H, W)
+                denoised = cv2.GaussianBlur(gray, (5, 5), sigma)
+                step += 1
 
-    # =========================
-    # STEP 3: THRESHOLD
-    # =========================
-    while True:
-        print("\n--- threshold (scale bias) ---")
+        # STEP 1: SHARPEN
+        elif step == 1:
 
-        v = input(f"[{params['scale']} {params['bias']}] → ").strip()
+            def apply_sharpen(v):
+                p = params.copy()
+                p["sharpen"] = v
+                sigma, alpha, _, _, _ = map_params(p, H, W)
+                blur = cv2.GaussianBlur(denoised, (5, 5), sigma)
+                return cv2.addWeighted(denoised, 1 + alpha, blur, -alpha, 0)
 
-        if v == "":
-            break
+            val, state = tune_loop("sharpen", params["sharpen"], apply_sharpen)
+            params["sharpen"] = val
 
-        try:
-            s, b = map(float, v.split())
-            params["scale"] = s
-            params["bias"] = b
-        except:
-            print("Invalid")
-            continue
+            if state == "back":
+                step -= 1
+            else:
+                sigma, alpha, _, _, _ = map_params(params, H, W)
+                blur = cv2.GaussianBlur(denoised, (5, 5), sigma)
+                sharp = cv2.addWeighted(denoised, 1 + alpha, blur, -alpha, 0)
+                step += 1
 
-        _, _, blockSize, C, _ = map_params(params, H, W)
+        # STEP 2: THRESHOLD
+        elif step == 2:
 
-        preview = cv2.adaptiveThreshold(
-            sharp,
-            255,
-            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-            cv2.THRESH_BINARY_INV,
-            blockSize,
-            C,
-        )
+            while True:
+                print("\n--- threshold (scale bias) ---")
+                v = input(f"[{params['scale']} {params['bias']}] → ").strip()
 
-        vp(preview)
+                if v == "":
+                    _, _, blockSize, C, _ = map_params(params, H, W)
+                    binary = cv2.adaptiveThreshold(
+                        sharp,
+                        255,
+                        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                        cv2.THRESH_BINARY_INV,
+                        blockSize,
+                        C,
+                    )
+                    step += 1
+                    break
 
-    _, _, blockSize, C, _ = map_params(params, H, W)
-    binary = cv2.adaptiveThreshold(
-        sharp, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, blockSize, C
-    )
+                if v.lower() == "b":
+                    step -= 1
+                    break
 
-    # =========================
-    # STEP 4: MORPH
-    # =========================
-    while True:
-        print("\n--- morph (open close) ---")
+                try:
+                    s, b = map(float, v.split())
+                    params["scale"] = s
+                    params["bias"] = b
+                except:
+                    print("Invalid")
+                    continue
 
-        v = input(f"[{params['open']} {params['close']}] → ").strip()
+                _, _, blockSize, C, _ = map_params(params, H, W)
+                preview = cv2.adaptiveThreshold(
+                    sharp,
+                    255,
+                    cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                    cv2.THRESH_BINARY_INV,
+                    blockSize,
+                    C,
+                )
+                vp(preview)
 
-        if v == "":
-            break
+        # STEP 3: MORPH
+        elif step == 3:
 
-        try:
-            o, c = map(float, v.split())
-            params["open"] = o
-            params["close"] = c
-        except:
-            print("Invalid")
-            continue
+            while True:
+                print("\n--- morph (open close) ---")
+                v = input(f"[{params['open']} {params['close']}] → ").strip()
 
-        out = binary.copy()
+                if v == "":
+                    morph = binary.copy()
 
-        if params["open"] > 0:
-            k = int(1 + params["open"] * params["gain_morph"])
-            kernel = np.ones((k, k), np.uint8)
-            out = cv2.morphologyEx(out, cv2.MORPH_OPEN, kernel)
+                    if params["open"] > 0:
+                        k = int(1 + params["open"] * params["gain_morph"])
+                        morph = cv2.morphologyEx(
+                            morph, cv2.MORPH_OPEN, np.ones((k, k), np.uint8)
+                        )
 
-        if params["close"] > 0:
-            k = int(1 + params["close"] * params["gain_morph"])
-            kernel = np.ones((k, k), np.uint8)
-            out = cv2.morphologyEx(out, cv2.MORPH_CLOSE, kernel)
+                    if params["close"] > 0:
+                        k = int(1 + params["close"] * params["gain_morph"])
+                        morph = cv2.morphologyEx(
+                            morph, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8)
+                        )
 
-        vp(out)
+                    step += 1
+                    break
 
-    morph = binary.copy()
+                if v.lower() == "b":
+                    step -= 1
+                    break
 
-    if params["open"] > 0:
-        k = int(1 + params["open"] * params["gain_morph"])
-        kernel = np.ones((k, k), np.uint8)
-        morph = cv2.morphologyEx(morph, cv2.MORPH_OPEN, kernel)
+                try:
+                    o, c = map(float, v.split())
+                    params["open"] = o
+                    params["close"] = c
+                except:
+                    print("Invalid")
+                    continue
 
-    if params["close"] > 0:
-        k = int(1 + params["close"] * params["gain_morph"])
-        kernel = np.ones((k, k), np.uint8)
-        morph = cv2.morphologyEx(morph, cv2.MORPH_CLOSE, kernel)
+                out = binary.copy()
 
-    # =========================
-    # STEP 5: AREA
-    # =========================
-    def apply_area(v):
-        p = params.copy()
-        p["area"] = v
-        _, _, _, _, MIN_AREA = map_params(p, H, W)
+                if params["open"] > 0:
+                    k = int(1 + params["open"] * params["gain_morph"])
+                    out = cv2.morphologyEx(
+                        out, cv2.MORPH_OPEN, np.ones((k, k), np.uint8)
+                    )
 
-        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(morph)
+                if params["close"] > 0:
+                    k = int(1 + params["close"] * params["gain_morph"])
+                    out = cv2.morphologyEx(
+                        out, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8)
+                    )
 
-        clean = np.zeros_like(morph)
-        for i in range(1, num_labels):
-            if stats[i, cv2.CC_STAT_AREA] >= MIN_AREA:
-                clean[labels == i] = 255
+                vp(out)
 
-        return clean
+        # STEP 4: AREA
+        elif step == 4:
 
-    params["area"] = tune_loop("area", params["area"], apply_area)
+            def apply_area(v):
+                p = params.copy()
+                p["area"] = v
+                _, _, _, _, MIN_AREA = map_params(p, H, W)
 
-    clean = apply_area(params["area"])
+                num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(morph)
+
+                clean = np.zeros_like(morph)
+                for i in range(1, num_labels):
+                    if stats[i, cv2.CC_STAT_AREA] >= MIN_AREA:
+                        clean[labels == i] = 255
+
+                return clean
+
+            val, state = tune_loop("area", params["area"], apply_area)
+            params["area"] = val
+
+            if state == "back":
+                step -= 1
+            else:
+                clean = apply_area(params["area"])
+                step += 1
 
     vp(clean)
-
     cv2.imwrite(os.path.join(OUTPUT_DIR, filename), clean)
     print("Saved.")
 
